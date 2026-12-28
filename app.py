@@ -463,35 +463,40 @@ SUM_FRAMES = {
 }
 
 
-def render_sum_chart(view):
-    st.markdown("**Sum of multipliers per time frame**")
-    frame = st.radio("Time frame", list(SUM_FRAMES), index=4, horizontal=True)
-
+def sum_by_frame(view, frame):
+    """Sum and count of multipliers per time bucket, placed mid-bucket."""
     agg = view.set_index("time")["mult"].resample(
         SUM_FRAMES[frame], label="left", closed="left").agg(["sum", "count"])
-    agg = agg[agg["count"] > 0]
+    step = pd.tseries.frequencies.to_offset(SUM_FRAMES[frame])
+    agg["start"] = agg.index
+    agg["width"] = (agg.index + step) - agg.index
+    agg["mid"] = agg.index + agg["width"] / 2
+    return agg[agg["count"] > 0]
 
-    log_sum = st.checkbox("Log scale (sum)", value=True)
+
+def add_sum_trace(fig, agg, row, overlap, log_sum):
     common = dict(
-        x=agg.index, y=agg["sum"], customdata=agg["count"],
-        hovertemplate="%{x|%b %d %H:%M}<br>Sum: %{y:,.0f}x<br>Rounds: %{customdata}<extra></extra>",
+        x=agg["mid"], y=agg["sum"], name="Sum of multipliers",
+        customdata=np.column_stack(
+            [agg["start"].dt.strftime("%b %d %H:%M"), agg["count"]]),
+        hovertemplate="From %{customdata[0]}<br>Sum: %{y:,.0f}x<br>"
+                      "Rounds: %{customdata[1]}<extra></extra>",
     )
     # thousands of bars are too thin to see and slow to draw
     if len(agg) > 2000:
-        trace = go.Scattergl(mode="lines", line=dict(color=NEON, width=1), **common)
+        trace = go.Scattergl(mode="lines", line=dict(color=CYAN, width=1),
+                             opacity=0.6 if overlap else 1, **common)
     else:
-        trace = go.Bar(marker=dict(color=NEON), **common)
-
-    fig = go.Figure(trace)
-    fig.update_layout(
-        template="plotly_dark", paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor=PANEL,
-        font=dict(family="JetBrains Mono, monospace", color=TEXT, size=11),
-        height=320, margin=dict(l=10, r=10, t=10, b=10),
-    )
-    fig.update_xaxes(gridcolor=LINE)
-    fig.update_yaxes(gridcolor=LINE, type="log" if log_sum else "linear")
-    st.plotly_chart(fig, config={"displaylogo": False, "scrollZoom": True})
-    st.caption("The first and last bars may cover only part of their time frame.")
+        trace = go.Bar(
+            width=agg["width"].dt.total_seconds() * 900,  # 90% of bucket, in ms
+            marker=dict(color=CYAN, line_width=0),
+            opacity=0.4 if overlap else 0.9, **common)
+    fig.add_trace(trace, row=row, col=1, secondary_y=overlap)
+    fig.update_yaxes(type="log" if log_sum else "linear",
+                     row=row, col=1, secondary_y=overlap)
+    if overlap:
+        fig.update_yaxes(showgrid=False, title_text="Sum", row=row, col=1,
+                         secondary_y=True)
 
 
 def compute_indicators(chrono, target):
@@ -507,16 +512,28 @@ def compute_indicators(chrono, target):
     return out
 
 
-def build_figure(view, target, pe, log_y, connect, has_ts):
+def build_figure(view, target, pe, log_y, connect, has_ts,
+                 agg=None, overlap=False, log_sum=True):
     x = view["time"] if has_ts else view["round"]
 
+    if agg is None:
+        titles = ["MULTIPLIER", "DROUGHT (ROUNDS SINCE TARGET)"]
+        heights, overlap = [0.6, 0.4], False
+    elif overlap:
+        titles = ["MULTIPLIER", "DROUGHT + SUM OF MULTIPLIERS"]
+        heights = [0.45, 0.55]
+    else:
+        titles = ["MULTIPLIER", "DROUGHT (ROUNDS SINCE TARGET)", "SUM OF MULTIPLIERS"]
+        heights = [0.4, 0.3, 0.3]
+
     fig = make_subplots(
-        rows=2,
+        rows=len(titles),
         cols=1,
         shared_xaxes=True,
         vertical_spacing=0.06,
-        row_heights=[0.6, 0.4],
-        subplot_titles=["MULTIPLIER", "DROUGHT (ROUNDS SINCE TARGET)"],
+        row_heights=heights,
+        subplot_titles=titles,
+        specs=[[{"secondary_y": overlap and i == 1}] for i in range(len(titles))],
     )
     # Style subplot titles before adding any line annotations
     fig.update_annotations(font=dict(color=MUTED, size=10))
@@ -565,13 +582,16 @@ def build_figure(view, target, pe, log_y, connect, has_ts):
         row=2, col=1,
     )
 
+    if agg is not None:
+        add_sum_trace(fig, agg, 2 if overlap else 3, overlap, log_sum)
+
     # ---------- layout ----------
     fig.update_layout(
         template="plotly_dark",
         paper_bgcolor="rgba(0,0,0,0)",
         plot_bgcolor=PANEL,
         font=dict(family="JetBrains Mono, monospace", color=TEXT, size=11),
-        height=650,
+        height=650 if agg is None or overlap else 850,
         margin=dict(l=10, r=10, t=50, b=10),
         legend=dict(
             orientation="h", y=1.02, x=0, yanchor="bottom",
@@ -747,18 +767,26 @@ def render_chart_section(multipliers, times, has_ts):
             rows.append(row)
         st.dataframe(pd.DataFrame(rows), hide_index=True)
 
-    fig = build_figure(view, target, pe, log_y, connect, has_ts)
+    agg, overlap, log_sum = None, False, True
+    if has_ts:
+        frame = st.radio("Sum time frame", list(SUM_FRAMES), index=4, horizontal=True)
+        t1, t2 = st.columns(2)
+        with t1:
+            overlap = st.checkbox("Overlap drought and sum", value=False)
+        with t2:
+            log_sum = st.checkbox("Log scale (sum)", value=True)
+        agg = sum_by_frame(view, frame)
+    else:
+        st.caption("Tick Estimated Timestamps to see the sum chart.")
+
+    fig = build_figure(view, target, pe, log_y, connect, has_ts,
+                       agg, overlap, log_sum)
     st.plotly_chart(
         fig,
         config={"displaylogo": False, "scrollZoom": True},
     )
 
     st.caption("Rounds are independent, so past droughts don't predict the next round.")
-
-    if has_ts:
-        render_sum_chart(view)
-    else:
-        st.caption("Tick Estimated Timestamps to see the sum chart.")
 
 
 # =====================================================================
