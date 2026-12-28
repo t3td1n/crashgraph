@@ -814,7 +814,10 @@ def render_chart_section(multipliers, times, has_ts):
             help="Short droughts since the last long one. Not included in the average.",
         )
     if runs:
-        st.caption("Streaks (oldest → newest): " + ", ".join(map(str, runs)))
+        st.caption(
+            "Streaks (oldest → newest): " + ", ".join(map(str, runs))
+            + f"  |  Current (still running): {open_run}"
+        )
     else:
         st.caption(
             "No complete streak yet. It needs two long droughts with short ones "
