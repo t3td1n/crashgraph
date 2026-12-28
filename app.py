@@ -457,6 +457,43 @@ def format_span(delta):
     return (f"{days}d " if days else "") + f"{hours}h {minutes}m"
 
 
+SUM_FRAMES = {
+    "1m": "1min", "5m": "5min", "15m": "15min", "30m": "30min",
+    "1h": "1h", "4h": "4h", "1D": "1D", "1W": "W-MON", "1M": "MS",
+}
+
+
+def render_sum_chart(view):
+    st.markdown("**Sum of multipliers per time frame**")
+    frame = st.radio("Time frame", list(SUM_FRAMES), index=4, horizontal=True)
+
+    agg = view.set_index("time")["mult"].resample(
+        SUM_FRAMES[frame], label="left", closed="left").agg(["sum", "count"])
+    agg = agg[agg["count"] > 0]
+
+    log_sum = st.checkbox("Log scale (sum)", value=True)
+    common = dict(
+        x=agg.index, y=agg["sum"], customdata=agg["count"],
+        hovertemplate="%{x|%b %d %H:%M}<br>Sum: %{y:,.0f}x<br>Rounds: %{customdata}<extra></extra>",
+    )
+    # thousands of bars are too thin to see and slow to draw
+    if len(agg) > 2000:
+        trace = go.Scattergl(mode="lines", line=dict(color=NEON, width=1), **common)
+    else:
+        trace = go.Bar(marker=dict(color=NEON), **common)
+
+    fig = go.Figure(trace)
+    fig.update_layout(
+        template="plotly_dark", paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor=PANEL,
+        font=dict(family="JetBrains Mono, monospace", color=TEXT, size=11),
+        height=320, margin=dict(l=10, r=10, t=10, b=10),
+    )
+    fig.update_xaxes(gridcolor=LINE)
+    fig.update_yaxes(gridcolor=LINE, type="log" if log_sum else "linear")
+    st.plotly_chart(fig, config={"displaylogo": False, "scrollZoom": True})
+    st.caption("The first and last bars may cover only part of their time frame.")
+
+
 def compute_indicators(chrono, target):
     out = chrono.copy()
 
@@ -717,6 +754,11 @@ def render_chart_section(multipliers, times, has_ts):
     )
 
     st.caption("Rounds are independent, so past droughts don't predict the next round.")
+
+    if has_ts:
+        render_sum_chart(view)
+    else:
+        st.caption("Tick Estimated Timestamps to see the sum chart.")
 
 
 # =====================================================================
