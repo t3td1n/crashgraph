@@ -284,7 +284,7 @@ section("03", "Options")
 rounds = st.number_input(
     "Number of historical outputs",
     min_value=1,
-    max_value=50000,
+    max_value=200000,
     value=10000
 )
 
@@ -765,7 +765,7 @@ if res:
             return "color: #00ff9c; font-weight: bold;"
         return "color: #5f7a6e;"
 
-    styled_df = df.style.map(color_multiplier, subset=["Multiplier"])
+    styled_df = df.head(5000).style.map(color_multiplier, subset=["Multiplier"])
 
     st.success(f"> {n:,} rounds generated")
 
@@ -784,6 +784,8 @@ if res:
     render_chart_section(multipliers, times, has_ts)
 
     section("06", "Historical Outputs")
+    if n > 5000:
+        st.caption("Table shows the newest 5,000 rounds. The CSV has all of them.")
     st.write(styled_df)
 
     csv = df.to_csv(index=False).encode("utf-8")
