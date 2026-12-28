@@ -424,6 +424,32 @@ def short_drought_streaks(mult, drought, target, limit, start=0):
     return complete, run
 
 
+def long_drought_gaps(mult, drought, target, limit, start=0):
+    """Stretches between long droughts (>= limit), oldest -> newest.
+
+    A stretch starts at the hit that ends a long drought and stops when the
+    next drought reaches `limit`. Returns (complete, open_from): complete is
+    a list of (start_row, stop_row, hits_inside); open_from is the row where
+    the running stretch began, or None.
+    """
+    hit_rows = np.flatnonzero(np.asarray(mult) >= target)
+    complete, open_from = [], None
+    for c in np.flatnonzero(np.asarray(drought) == limit):
+        if open_from is not None:
+            inside = int(((hit_rows > open_from) & (hit_rows < c)).sum())
+            complete.append((open_from, int(c), inside))
+        later = hit_rows[hit_rows > c]
+        open_from = int(later[0]) if len(later) and later[0] >= start else None
+    return complete, open_from
+
+
+def format_span(delta):
+    minutes = int(delta.total_seconds() // 60)
+    days, minutes = divmod(minutes, 1440)
+    hours, minutes = divmod(minutes, 60)
+    return (f"{days}d " if days else "") + f"{hours}h {minutes}m"
+
+
 def compute_indicators(chrono, target):
     out = chrono.copy()
 
@@ -626,6 +652,50 @@ def render_chart_section(multipliers, times, has_ts):
             "No complete streak yet. It needs two long droughts with short ones "
             "between them: plot more rounds or lower the limit."
         )
+
+    # ---------- time between long droughts ----------
+    gaps, open_from = long_drought_gaps(mults, droughts, target, int(limit), start)
+    last = len(ind) - 1
+
+    g1, g2 = st.columns(2)
+    with g1:
+        if open_from is not None:
+            rounds_since = f"{last - open_from:,} rounds"
+            value = (format_span(ind["time"].iloc[last] - ind["time"].iloc[open_from])
+                     if has_ts else rounds_since)
+            st.metric(
+                f"Current: no {int(limit):,} wait for", value,
+                rounds_since if has_ts else None, delta_color="off",
+                help="Time since the hit that ended the last long drought, up to your latest round.",
+            )
+        else:
+            st.metric(
+                f"Current: no {int(limit):,} wait for",
+                "In one now" if droughts[-1] >= limit else "n/a",
+                help="n/a means no long drought ended in the plotted rounds.",
+            )
+    with g2:
+        if gaps and has_ts:
+            spans = [ind["time"].iloc[b] - ind["time"].iloc[a] for a, b, _ in gaps]
+            value = format_span(sum(spans, pd.Timedelta(0)) / len(spans))
+        elif gaps:
+            value = f"{np.mean([b - a for a, b, _ in gaps]):,.0f} rounds"
+        else:
+            value = "n/a"
+        st.metric(f"Average time between {int(limit):,} waits", value)
+
+    if gaps:
+        rows = []
+        for a, b, inside in gaps:
+            row = {}
+            if has_ts:
+                row["From (UTC)"] = ind["time"].iloc[a].strftime("%b %d %H:%M")
+                row["To (UTC)"] = ind["time"].iloc[b].strftime("%b %d %H:%M")
+                row["Time taken"] = format_span(ind["time"].iloc[b] - ind["time"].iloc[a])
+            row["Rounds"] = b - a
+            row["Short streak"] = inside
+            rows.append(row)
+        st.dataframe(pd.DataFrame(rows), hide_index=True)
 
     fig = build_figure(view, target, pe, log_y, connect, has_ts)
     st.plotly_chart(
