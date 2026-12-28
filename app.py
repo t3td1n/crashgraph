@@ -3,7 +3,6 @@ import hashlib
 import hmac
 import math
 from datetime import datetime, timedelta
-from collections import Counter
 
 import numpy as np
 import pandas as pd
@@ -286,7 +285,7 @@ rounds = st.number_input(
     "Number of historical outputs",
     min_value=1,
     max_value=50000,
-    value=1000
+    value=10000
 )
 
 o1, o2, o3 = st.columns(3)
@@ -295,7 +294,7 @@ with o1:
 with o2:
     show_hashes = st.checkbox("Show Hashes", value=False)
 with o3:
-    show_stats = st.checkbox("Show Statistics", value=True)
+    show_timeline = st.checkbox("Show Timeline", value=True)
 
 st.write("")
 
@@ -365,21 +364,6 @@ def generate_rounds(start_hash, seed_value, n_rounds, anchor_time, with_ts):
 # =====================================================================
 # INDICATORS
 # =====================================================================
-OVERLAY_OPTIONS = [
-    "Rolling Median",
-    "SMA (geometric)",
-    "EMA (log)",
-    "Bollinger Bands (log)",
-    "Target Line",
-]
-
-PANEL_HIT = "Hit Rate vs Expected"
-PANEL_DROUGHT = "Drought (rounds since target)"
-PANEL_Z = "Hit Z-Score"
-PANEL_RSI = "RSI (log multiplier)"
-PANEL_OPTIONS = [PANEL_HIT, PANEL_DROUGHT, PANEL_Z, PANEL_RSI]
-
-
 def expected_hit_prob(target):
     # From the formula: P(m >= x) ≈ 0.99 / x
     return min(1.0, 0.99 / target)
@@ -440,35 +424,11 @@ def short_drought_streaks(mult, drought, target, limit, start=0):
     return complete, run
 
 
-def compute_indicators(chrono, target, pe, prm):
+def compute_indicators(chrono, target):
     out = chrono.copy()
-    m = out["mult"]
-    lm = np.log(m)  # log space: multipliers are heavy-tailed
-
-    # Overlays
-    out["sma_geo"] = np.exp(lm.rolling(prm["ma"]).mean())
-    out["ema_log"] = np.exp(lm.ewm(span=prm["ma"], adjust=False).mean())
-    out["median"] = m.rolling(prm["ma"]).median()
-
-    mid = lm.rolling(prm["bb"]).mean()
-    sd = lm.rolling(prm["bb"]).std()
-    out["bb_mid"] = np.exp(mid)
-    out["bb_up"] = np.exp(mid + prm["bb_k"] * sd)
-    out["bb_lo"] = np.exp(mid - prm["bb_k"] * sd)
-
-    # RSI (Wilder) on log multiplier
-    d = lm.diff()
-    gain = d.clip(lower=0).ewm(alpha=1 / prm["rsi"], adjust=False).mean()
-    loss = (-d.clip(upper=0)).ewm(alpha=1 / prm["rsi"], adjust=False).mean()
-    out["rsi"] = 100 - 100 / (1 + gain / loss)
-
-    # Hit-based indicators
-    hits = (m >= target).astype(float)
-    w = prm["hit"]
-    out["hit_rate"] = hits.rolling(w).mean() * 100
-    out["hit_z"] = (hits.rolling(w).sum() - w * pe) / math.sqrt(w * pe * (1 - pe))
 
     # Rounds since last hit (0 on a hit round)
+    hits = (out["mult"] >= target).astype(float)
     grp = hits.cumsum()
     drought = hits.groupby(grp).cumcount()
     drought[grp == 0] += 1  # misses before the very first hit
@@ -477,19 +437,16 @@ def compute_indicators(chrono, target, pe, prm):
     return out
 
 
-def build_figure(view, overlays, panels, target, pe, prm, log_y, connect, has_ts):
+def build_figure(view, target, pe, log_y, connect, has_ts):
     x = view["time"] if has_ts else view["round"]
 
-    rows = 1 + len(panels)
-    heights = ([0.5] + [0.5 / len(panels)] * len(panels)) if panels else [1.0]
-
     fig = make_subplots(
-        rows=rows,
+        rows=2,
         cols=1,
         shared_xaxes=True,
-        vertical_spacing=0.04,
-        row_heights=heights,
-        subplot_titles=["MULTIPLIER"] + [p.upper() for p in panels],
+        vertical_spacing=0.06,
+        row_heights=[0.6, 0.4],
+        subplot_titles=["MULTIPLIER", "DROUGHT (ROUNDS SINCE TARGET)"],
     )
     # Style subplot titles before adding any line annotations
     fig.update_annotations(font=dict(color=MUTED, size=10))
@@ -510,125 +467,33 @@ def build_figure(view, overlays, panels, target, pe, prm, log_y, connect, has_ts
         row=1, col=1,
     )
 
-    # ---------- overlays ----------
-    def overlay_line(y, name, color, dash=None, width=1.3):
-        fig.add_trace(
-            go.Scattergl(
-                x=x, y=y, mode="lines", name=name,
-                line=dict(color=color, width=width, dash=dash),
-                hovertemplate=f"{name}: %{{y:.2f}}x<extra></extra>",
-            ),
-            row=1, col=1,
+    # Drawn as a trace (not a shape) so it behaves correctly on log axes
+    fig.add_trace(
+        go.Scattergl(
+            x=x, y=np.full(len(view), target), mode="lines",
+            name=f"Target {target:.2f}x",
+            line=dict(color=AMBER, width=1, dash="dash"), hoverinfo="skip",
+        ),
+        row=1, col=1,
+    )
+
+    # ---------- drought panel ----------
+    for q, lbl in [(0.5, "p50"), (0.95, "p95"), (0.99, "p99")]:
+        k = drought_quantile(pe, q)
+        fig.add_hline(
+            y=k, line=dict(color=MUTED, dash="dot", width=1),
+            annotation_text=f"{lbl} = {k}",
+            annotation_font=dict(color=MUTED, size=10),
+            annotation_position="top left", row=2, col=1,
         )
-
-    if "Bollinger Bands (log)" in overlays:
-        fig.add_trace(
-            go.Scattergl(
-                x=x, y=view["bb_up"], mode="lines", name="BB upper",
-                line=dict(color=CYAN, width=1), hoverinfo="skip",
-            ),
-            row=1, col=1,
-        )
-        fig.add_trace(
-            go.Scattergl(
-                x=x, y=view["bb_lo"], mode="lines", name="BB lower",
-                line=dict(color=CYAN, width=1), fill="tonexty",
-                fillcolor="rgba(0,208,255,0.07)", hoverinfo="skip",
-            ),
-            row=1, col=1,
-        )
-        overlay_line(view["bb_mid"], "BB mid", CYAN, dash="dot", width=1)
-
-    if "SMA (geometric)" in overlays:
-        overlay_line(view["sma_geo"], f"SMA{prm['ma']} (geo)", AMBER)
-
-    if "EMA (log)" in overlays:
-        overlay_line(view["ema_log"], f"EMA{prm['ma']} (log)", MAGENTA)
-
-    if "Rolling Median" in overlays:
-        overlay_line(view["median"], f"Median{prm['ma']}", TEXT)
-
-    if "Target Line" in overlays:
-        # Drawn as a trace (not a shape) so it behaves correctly on log axes
-        overlay_line(
-            np.full(len(view), target),
-            f"Target {target:.2f}x",
-            AMBER, dash="dash", width=1,
-        )
-
-    # ---------- indicator panels ----------
-    for r, name in enumerate(panels, start=2):
-
-        if name == PANEL_HIT:
-            band = prm["z"] * math.sqrt(pe * (1 - pe) / prm["hit"]) * 100
-            fig.add_hrect(
-                y0=max(0, pe * 100 - band), y1=min(100, pe * 100 + band),
-                fillcolor=NEON, opacity=0.07, line_width=0, row=r, col=1,
-            )
-            fig.add_hline(
-                y=pe * 100, line=dict(color=AMBER, dash="dash", width=1),
-                annotation_text=f"expected {pe * 100:.2f}%",
-                annotation_font=dict(color=AMBER, size=10),
-                annotation_position="top left", row=r, col=1,
-            )
-            fig.add_trace(
-                go.Scattergl(
-                    x=x, y=view["hit_rate"], mode="lines",
-                    name=f"Hit% ≥{target:.2f}x ({prm['hit']})",
-                    line=dict(color=NEON, width=1.2),
-                    hovertemplate="Hit rate: %{y:.2f}%<extra></extra>",
-                ),
-                row=r, col=1,
-            )
-
-        elif name == PANEL_DROUGHT:
-            for q, lbl in [(0.5, "p50"), (0.95, "p95"), (0.99, "p99")]:
-                k = drought_quantile(pe, q)
-                fig.add_hline(
-                    y=k, line=dict(color=MUTED, dash="dot", width=1),
-                    annotation_text=f"{lbl} = {k}",
-                    annotation_font=dict(color=MUTED, size=10),
-                    annotation_position="top left", row=r, col=1,
-                )
-            fig.add_trace(
-                go.Scattergl(
-                    x=x, y=view["drought"], mode="lines",
-                    name="Drought", line=dict(color=MAGENTA, width=1),
-                    hovertemplate="Rounds since ≥target: %{y}<extra></extra>",
-                ),
-                row=r, col=1,
-            )
-
-        elif name == PANEL_Z:
-            fig.add_hrect(
-                y0=-prm["z"], y1=prm["z"], fillcolor=NEON, opacity=0.07,
-                line_width=0, row=r, col=1,
-            )
-            fig.add_hline(y=0, line=dict(color=MUTED, width=1), row=r, col=1)
-            fig.add_trace(
-                go.Scattergl(
-                    x=x, y=view["hit_z"], mode="lines",
-                    name=f"Hit Z ({prm['hit']})", line=dict(color=CYAN, width=1.2),
-                    hovertemplate="Z: %{y:.2f}<extra></extra>",
-                ),
-                row=r, col=1,
-            )
-
-        elif name == PANEL_RSI:
-            for lvl in (30, 70):
-                fig.add_hline(
-                    y=lvl, line=dict(color=MUTED, dash="dot", width=1),
-                    row=r, col=1,
-                )
-            fig.add_trace(
-                go.Scattergl(
-                    x=x, y=view["rsi"], mode="lines",
-                    name=f"RSI{prm['rsi']}", line=dict(color=AMBER, width=1.2),
-                    hovertemplate="RSI: %{y:.1f}<extra></extra>",
-                ),
-                row=r, col=1,
-            )
-            fig.update_yaxes(range=[0, 100], row=r, col=1)
+    fig.add_trace(
+        go.Scattergl(
+            x=x, y=view["drought"], mode="lines",
+            name="Drought", line=dict(color=MAGENTA, width=1),
+            hovertemplate="Rounds since ≥target: %{y}<extra></extra>",
+        ),
+        row=2, col=1,
+    )
 
     # ---------- layout ----------
     fig.update_layout(
@@ -636,7 +501,7 @@ def build_figure(view, overlays, panels, target, pe, prm, log_y, connect, has_ts
         paper_bgcolor="rgba(0,0,0,0)",
         plot_bgcolor=PANEL,
         font=dict(family="JetBrains Mono, monospace", color=TEXT, size=11),
-        height=440 + 170 * len(panels),
+        height=650,
         margin=dict(l=10, r=10, t=50, b=10),
         legend=dict(
             orientation="h", y=1.02, x=0, yanchor="bottom",
@@ -668,14 +533,14 @@ def render_chart_section(multipliers, times, has_ts):
     with c1:
         plot_n = st.number_input(
             "Rounds to plot (most recent)",
-            min_value=1, max_value=n, value=min(n, 1050),
+            min_value=1, max_value=n, value=min(n, 10000),
             help="How many of the newest rounds to show on the chart.",
         )
     with c2:
         target = st.number_input(
             "Target multiplier",
             min_value=1.01, max_value=1_000_000.0,
-            value=2.0, step=0.5, format="%.2f",
+            value=1000.0, step=0.5, format="%.2f",
             help="The cash-out point you care about. Green dots = rounds that reached it.",
         )
     with c3:
@@ -685,53 +550,12 @@ def render_chart_section(multipliers, times, has_ts):
         )
         connect = st.checkbox("Connect points", value=False)
 
-    overlays = st.multiselect(
-        "Overlays (main chart)",
-        OVERLAY_OPTIONS,
-        default=["Rolling Median", "Target Line"],
-        help=(
-            "Smoothing lines drawn over the dots. "
-            "Rolling Median is the easiest to read: the 'typical' recent round."
-        ),
-    )
-    panels = st.multiselect(
-        "Indicator panels",
-        PANEL_OPTIONS,
-        default=[PANEL_HIT, PANEL_DROUGHT],
-        help=(
-            "Extra charts under the main one. Hit Rate and Drought are the most useful. "
-            "Shaded bands = normal luck."
-        ),
-    )
-
-    with st.expander("Indicator parameters"):
-        p1, p2, p3 = st.columns(3)
-        with p1:
-            ma = st.number_input(
-                "MA / Median window", 2, 5000, 50,
-                help="How many recent rounds the smoothing lines look back at.",
-            )
-            rsi_p = st.number_input("RSI period", 2, 500, 14)
-        with p2:
-            bb = st.number_input("Bollinger window", 2, 5000, 50)
-            bb_k = st.number_input("Bollinger σ", 0.5, 5.0, 2.0, step=0.5)
-        with p3:
-            hit_w = st.number_input(
-                "Hit-rate / Z window", 5, 10000, 100,
-                help="How many recent rounds the hit-rate is measured over.",
-            )
-            z = st.number_input(
-                "Noise band (± z)", 0.5, 5.0, 2.0, step=0.5,
-                help="Width of the shaded 'normal luck' zone. Leave at 2.",
-            )
-
     limit = st.number_input(
         "Short drought = fewer than (rounds)",
         min_value=1, max_value=1_000_000, value=2000, step=100,
         help="Counts how many droughts below this happen in a row, between two longer ones.",
     )
 
-    prm = dict(ma=int(ma), rsi=int(rsi_p), bb=int(bb), bb_k=bb_k, hit=int(hit_w), z=z)
     pe = expected_hit_prob(target)
 
     # Chronological order (oldest -> newest). Indicators are computed on the
@@ -743,27 +567,14 @@ def render_chart_section(multipliers, times, has_ts):
     if has_ts:
         chrono["time"] = pd.to_datetime(times[::-1])
 
-    ind = compute_indicators(chrono, target, pe, prm)
+    ind = compute_indicators(chrono, target)
     view = ind.iloc[-int(plot_n):]
 
     # ---------- summary metrics ----------
-    obs = (view["mult"] >= target).mean() * 100
     longest = int(view["drought"].max())
     exp_long = expected_longest_drought(len(view), pe)
 
-    lm_full = pd.Series(np.log(chrono["mult"]))
-    ac = lm_full.autocorr(lag=1) if n > 2 else float("nan")
-    ac_band = 2 / math.sqrt(n) if n > 0 else float("nan")
-
-    m1, m2, m3, m4 = st.columns(4)
-    with m1:
-        st.metric(
-            f"Hit ≥{target:.2f}x (view)",
-            f"{obs:.2f}%",
-            f"{obs - pe * 100:+.2f} vs exp {pe * 100:.2f}%",
-            delta_color="off",
-            help="Share of plotted rounds that reached your target, vs what the math expects.",
-        )
+    m2, m3 = st.columns(2)
     with m2:
         st.metric(
             "Current Drought",
@@ -779,14 +590,6 @@ def render_chart_section(multipliers, times, has_ts):
             f"expected ≈ {exp_long:.0f}",
             delta_color="off",
             help="Worst losing streak in the chart vs how long the worst streak normally is.",
-        )
-    with m4:
-        st.metric(
-            "Lag-1 Autocorr (log)",
-            f"{ac:+.4f}",
-            f"noise band ±{ac_band:.4f}",
-            delta_color="off",
-            help="Tests whether one round affects the next. Inside the band = no connection.",
         )
 
     # ---------- short-drought streaks ----------
@@ -824,17 +627,13 @@ def render_chart_section(multipliers, times, has_ts):
             "between them: plot more rounds or lower the limit."
         )
 
-    fig = build_figure(view, overlays, panels, target, pe, prm, log_y, connect, has_ts)
+    fig = build_figure(view, target, pe, log_y, connect, has_ts)
     st.plotly_chart(
         fig,
         config={"displaylogo": False, "scrollZoom": True},
     )
 
-    st.caption(
-        "Bands show the range normal randomness produces. "
-        "Values inside them are noise; values outside happen occasionally by chance. "
-        "Rounds are independent, so no indicator predicts the next round."
-    )
+    st.caption("Rounds are independent, so past droughts don't predict the next round.")
 
 
 # =====================================================================
@@ -900,67 +699,21 @@ if res:
 
     st.success(f"> {n:,} rounds generated")
 
-    if show_stats:
-        section("04", "Statistics")
+    if show_timeline and has_ts:
+        section("04", "Timeline")
+        span = res["anchor"] - res["earliest"]
+        t1, t2, t3 = st.columns(3)
+        with t1:
+            st.metric("Latest Timestamp", res["anchor"].strftime("%Y-%m-%d %H:%M"))
+        with t2:
+            st.metric("Earliest Estimate", res["earliest"].strftime("%Y-%m-%d %H:%M"))
+        with t3:
+            st.metric("Estimated Timespan", str(span).split(".")[0])
 
-        avg_multiplier = sum(multipliers) / n
-        highest_multiplier = max(multipliers)
-        median_multiplier = sorted(multipliers)[n // 2]
-        hit_2x = sum(1 for x in multipliers if x >= 2)
-        hit_10x = sum(1 for x in multipliers if x >= 10)
-        hit_100x = sum(1 for x in multipliers if x >= 100)
-
-        c1, c2, c3 = st.columns(3)
-        with c1:
-            st.metric("Average Multiplier", f"{avg_multiplier:.2f}x")
-            st.metric("Median Multiplier", f"{median_multiplier:.2f}x")
-        with c2:
-            st.metric("Highest Multiplier", f"{highest_multiplier:.2f}x")
-            st.metric("Hit Rate ≥2x", f"{hit_2x / n * 100:.2f}%")
-        with c3:
-            st.metric("Hit Rate ≥10x", f"{hit_10x / n * 100:.2f}%")
-            st.metric("Hit Rate ≥100x", f"{hit_100x / n * 100:.2f}%")
-
-        section("05", "< 2x Streak Analysis")
-
-        streaks = []
-        current_streak = 0
-        for value in multipliers:
-            if value < 2:
-                current_streak += 1
-            else:
-                if current_streak > 0:
-                    streaks.append(current_streak)
-                current_streak = 0
-        if current_streak > 0:
-            streaks.append(current_streak)
-
-        if streaks:
-            streak_df = pd.DataFrame(
-                sorted(Counter(streaks).items()),
-                columns=["Streak Length", "Occurrences"],
-            )
-            s1, s2 = st.columns([3, 1])
-            with s1:
-                st.dataframe(streak_df, use_container_width=True, hide_index=True)
-            with s2:
-                st.metric("Maximum <2x Streak", max(streaks))
-
-        if has_ts:
-            section("06", "Timeline")
-            span = res["anchor"] - res["earliest"]
-            t1, t2, t3 = st.columns(3)
-            with t1:
-                st.metric("Latest Timestamp", res["anchor"].strftime("%Y-%m-%d %H:%M"))
-            with t2:
-                st.metric("Earliest Estimate", res["earliest"].strftime("%Y-%m-%d %H:%M"))
-            with t3:
-                st.metric("Estimated Timespan", str(span).split(".")[0])
-
-    section("07", "Chart & Indicators")
+    section("05", "Drought Tracker")
     render_chart_section(multipliers, times, has_ts)
 
-    section("08", "Historical Outputs")
+    section("06", "Historical Outputs")
     st.write(styled_df)
 
     csv = df.to_csv(index=False).encode("utf-8")
