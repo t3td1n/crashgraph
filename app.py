@@ -142,6 +142,7 @@ THEME_CSS = """
 
 /* ---------- buttons ---------- */
 .stButton > button,
+.stFormSubmitButton > button,
 .stDownloadButton > button {
     background: transparent;
     color: var(--neon);
@@ -154,10 +155,12 @@ THEME_CSS = """
     transition: all 0.15s ease;
 }
 .stButton > button p,
+.stFormSubmitButton > button p,
 .stDownloadButton > button p {
     font-family: 'JetBrains Mono', monospace;
 }
 .stButton > button:hover,
+.stFormSubmitButton > button:hover,
 .stDownloadButton > button:hover,
 .stButton > button:focus:not(:active) {
     background: var(--neon);
@@ -166,6 +169,7 @@ THEME_CSS = """
     box-shadow: 0 0 18px rgba(0,255,156,0.55);
 }
 .stButton > button:hover p,
+.stFormSubmitButton > button:hover p,
 .stDownloadButton > button:hover p { color: var(--bg) !important; }
 .stButton > button:active { transform: translateY(1px); }
 
@@ -245,9 +249,12 @@ MAGENTA = "#ff2bd6"
 CYAN = "#00d0ff"
 
 
-def section(num, label):
+def section(num, label, color=None):
+    style = (f' style="color:{color}; border-top:1px solid {color}55; '
+             f'border-bottom-color:{color}55; padding-top:0.9rem; margin-top:3rem;"'
+             if color else "")
     st.markdown(
-        f'<div class="ct-section"><span>{num}</span> // {label}</div>',
+        f'<div class="ct-section"{style}><span>{num}</span> // {label}</div>',
         unsafe_allow_html=True
     )
 
@@ -555,7 +562,8 @@ def build_figure(view, target, pe, log_y, connect, has_ts):
 def render_chart_section(multipliers, times, has_ts):
     n = len(multipliers)
 
-    c1, c2, c3 = st.columns(3)
+    form = st.form("plot_form")
+    c1, c2, c3 = form.columns(3)
     with c1:
         plot_n = st.number_input(
             "Rounds to plot (most recent)",
@@ -576,11 +584,16 @@ def render_chart_section(multipliers, times, has_ts):
         )
         connect = st.checkbox("Connect points", value=False)
 
-    limit = st.number_input(
+    limit = form.number_input(
         "Short drought = fewer than (rounds)",
         min_value=1, max_value=1_000_000, value=2000, step=100,
         help="Counts how many droughts below this happen in a row, between two longer ones.",
     )
+    if form.form_submit_button("Plot"):
+        st.session_state["plotted"] = True
+    if not st.session_state.get("plotted"):
+        st.caption("Set your values, then click Plot.")
+        return
 
     pe = expected_hit_prob(target)
 
@@ -725,6 +738,7 @@ if st.button("Generate"):
         latest_hash, seed, int(rounds), parsed_timestamp, generate_timestamps
     )
 
+    st.session_state["plotted"] = False
     st.session_state["results"] = dict(
         hashes=hashes,
         multipliers=multipliers,
@@ -765,7 +779,6 @@ if res:
             return "color: #00ff9c; font-weight: bold;"
         return "color: #5f7a6e;"
 
-    styled_df = df.head(5000).style.map(color_multiplier, subset=["Multiplier"])
 
     st.success(f"> {n:,} rounds generated")
 
@@ -780,16 +793,27 @@ if res:
         with t3:
             st.metric("Estimated Timespan", str(span).split(".")[0])
 
-    section("05", "Drought Tracker")
+    section("05", "Drought Tracker", "#ffd24a")
     render_chart_section(multipliers, times, has_ts)
 
-    section("06", "Historical Outputs")
-    if n > 5000:
-        st.caption("Table shows the newest 5,000 rounds. The CSV has all of them.")
-    st.write(styled_df)
+    section("06", "Historical Outputs", CYAN)
+    pages = math.ceil(n / 5000)
+    page = 1
+    if pages > 1:
+        page = st.number_input(
+            f"Page (1 = newest, {pages} = oldest)",
+            min_value=1, max_value=pages, value=1,
+        )
+    shown = df.iloc[(page - 1) * 5000: page * 5000]
+    st.caption(f"Rounds {shown['Round'].iloc[0]:,} to {shown['Round'].iloc[-1]:,} of {n:,}")
+    st.dataframe(
+        shown.style.map(color_multiplier, subset=["Multiplier"]),
+        hide_index=True,
+    )
 
     csv = df.to_csv(index=False).encode("utf-8")
-    st.download_button("Download CSV", csv, "crashtory_v3_5.csv", "text/csv")
+    st.download_button(
+        f"Download CSV ({len(df):,} rounds)", csv, f"crashtory_{len(df)}_rounds.csv", "text/csv")
 
 st.markdown(
     '<div class="ct-foot">CRASHTORY // END OF LINE</div>',
