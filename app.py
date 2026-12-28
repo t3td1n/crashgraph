@@ -399,6 +399,47 @@ def expected_longest_drought(n, pe):
     return math.log(n * pe) / -math.log(1 - pe)
 
 
+def short_drought_streaks(mult, drought, target, limit, start=0):
+    """Runs of consecutive droughts shorter than `limit`, oldest -> newest.
+
+    A drought is the number of misses before a hit (0 for back-to-back hits).
+    A run is complete only if a long drought (>= limit) sits on both sides.
+    Returns (complete_runs, current_open_run).
+    """
+    mult = np.asarray(mult, dtype=float)
+    drought = np.asarray(drought, dtype=int)
+
+    complete, run = [], 0
+    bounded = False  # have we seen a long drought to start a run from?
+
+    hit_rows = np.flatnonzero(mult >= target)
+    for i in hit_rows[hit_rows >= start]:
+        # value on the row before the hit = the peak of that drought
+        if i > 0:
+            length = 0 if mult[i - 1] >= target else drought[i - 1]
+        else:
+            length = 0
+
+        # the oldest drought in the data is cut off, so a short one is unknown
+        if i == hit_rows[0] and length < limit:
+            continue
+
+        if length >= limit:
+            if bounded and run:
+                complete.append(run)
+            run, bounded = 0, True
+        else:
+            run += 1
+
+    # an unfinished drought that already reached the limit also ends the run
+    if len(drought) and drought[-1] >= limit:
+        if bounded and run:
+            complete.append(run)
+        run = 0
+
+    return complete, run
+
+
 def compute_indicators(chrono, target, pe, prm):
     out = chrono.copy()
     m = out["mult"]
@@ -684,6 +725,12 @@ def render_chart_section(multipliers, times, has_ts):
                 help="Width of the shaded 'normal luck' zone. Leave at 2.",
             )
 
+    limit = st.number_input(
+        "Short drought = fewer than (rounds)",
+        min_value=1, max_value=1_000_000, value=2000, step=100,
+        help="Counts how many droughts below this happen in a row, between two longer ones.",
+    )
+
     prm = dict(ma=int(ma), rsi=int(rsi_p), bb=int(bb), bb_k=bb_k, hit=int(hit_w), z=z)
     pe = expected_hit_prob(target)
 
@@ -740,6 +787,38 @@ def render_chart_section(multipliers, times, has_ts):
             f"noise band ±{ac_band:.4f}",
             delta_color="off",
             help="Tests whether one round affects the next. Inside the band = no connection.",
+        )
+
+    # ---------- short-drought streaks ----------
+    # Use full history so the first drought in view keeps its true length,
+    # then only count hits that fall inside the plotted window
+    start = len(ind) - len(view)
+    mults = ind["mult"].to_numpy()
+    droughts = ind["drought"].to_numpy()
+    runs, open_run = short_drought_streaks(
+        mults, droughts, target, int(limit), start)
+
+    s1, s2, s3 = st.columns(3)
+    with s1:
+        st.metric(
+            f"Avg streak of droughts <{int(limit):,}",
+            f"{np.mean(runs):.1f}" if runs else "n/a",
+            f"from {len(runs)} complete streak(s)",
+            delta_color="off",
+        )
+    with s2:
+        st.metric("Longest complete streak", max(runs) if runs else "n/a")
+    with s3:
+        st.metric(
+            "Current streak", open_run,
+            help="Short droughts since the last long one. Not included in the average.",
+        )
+    if runs:
+        st.caption("Streaks (oldest → newest): " + ", ".join(map(str, runs)))
+    else:
+        st.caption(
+            "No complete streak yet. It needs two long droughts with short ones "
+            "between them: plot more rounds or lower the limit."
         )
 
     fig = build_figure(view, overlays, panels, target, pe, prm, log_y, connect, has_ts)
